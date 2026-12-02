@@ -34,7 +34,7 @@ it('fills only empty input with the exact fictional German example without a req
   expect(screen.getByRole('note', { name: 'Возможности обнаружения' })).toHaveTextContent('Национальные номера других стран и префикс 00 не покрываются')
   expect(screen.getByRole('note', { name: 'Возможности обнаружения' })).toHaveTextContent('ext. 123')
   expect(screen.getByRole('note', { name: 'Возможности обнаружения' })).toHaveTextContent('перед подписью стоит пробел')
-  expect(screen.getByRole('note', { name: 'Возможности обнаружения' })).toHaveTextContent('+12025550100ext.123')
+  expect(screen.getByRole('note', { name: 'Возможности обнаружения' })).toHaveTextContent('+12025550100ext.123, весь номер остаётся вне покрытия')
   expect(screen.getByText(/Пример вымышленный и написан на немецком/)).toBeVisible()
   const input = screen.getByLabelText('Текст для проверки')
   const fill = screen.getByRole('button', { name: 'Вставить пример' })

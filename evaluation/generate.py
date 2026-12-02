@@ -456,6 +456,12 @@ _PHONE_DOCUMENTS: list[dict[str, object]] = [
         " is not national form.",
         annotate=False,
     ),
+    {
+        "id": "phone-clean-0005",
+        "lang": "clean",
+        "text": "References SKU030123456 and ref_030123456.",
+        "entities": [],
+    },
 ]
 
 
