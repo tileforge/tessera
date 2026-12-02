@@ -138,3 +138,4 @@
 {"entities": [], "id": "phone-clean-0002", "lang": "clean", "text": "Prefix 00 1 202 555 0100 is not international form."}
 {"entities": [], "id": "phone-clean-0003", "lang": "clean", "text": "Date 2026-11-25, order 12345678901234."}
 {"entities": [], "id": "phone-clean-0004", "lang": "clean", "text": "Prefix 0049 30 123456 is not national form."}
+{"entities": [], "id": "phone-clean-0005", "lang": "clean", "text": "References SKU030123456 and ref_030123456."}
