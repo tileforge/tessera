@@ -4085,12 +4085,13 @@ mod buffer_tests {
         ));
 
         // `{value:[KIND_1]}` is a bare position inside a container; ``` ``…`` ```
-        // is a region. Same values, same seam, different rule.
+        // is a region. Same values, same seam, same strict rule.
         let mut refused: std::collections::BTreeMap<&str, Vec<(String, String)>> =
             [("container", vec![]), ("region", vec![])]
                 .into_iter()
                 .collect();
         let mut totals: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut admitted_phones = Vec::new();
         for line in corpus.lines() {
             let document: serde_json::Value = serde_json::from_str(line).unwrap();
             let text: Vec<char> = document["text"].as_str().unwrap().chars().collect();
@@ -4128,6 +4129,9 @@ mod buffer_tests {
                                 out, restored,
                                 "{kind} was never substituted at a {place}, so it was never judged"
                             );
+                            if kind == "PHONE_NUMBER" && place == "region" {
+                                admitted_phones.push(value.clone());
+                            }
                         }
                     }
                 }
@@ -4183,10 +4187,8 @@ mod buffer_tests {
         // paying for a fourth character, which is the thing worth seeing.
         //
         // PHONE_NUMBER is a fifth type, paying for `+` and parentheses.
-        // `word_characters_only` admits neither, and every international number
-        // in the corpus carries `+`. Widening the allowlist would change the
-        // rule this test exists to hold still, so a streamed substitution into
-        // a bare position or a code region refuses the number. Prose does not.
+        // International numbers are refused, but the German national fixture
+        // uses only digits and a space, which the existing rule admits.
         assert_eq!(
             kinds,
             ["DE_STEUERNUMMER", "EMAIL", "ORG", "PERSON", "PHONE_NUMBER"]
@@ -4195,7 +4197,7 @@ mod buffer_tests {
             "the set of formats a region cannot carry changed: {:#?}",
             refused["region"]
         );
-        for kind in ["EMAIL", "DE_STEUERNUMMER", "PHONE_NUMBER"] {
+        for kind in ["EMAIL", "DE_STEUERNUMMER"] {
             let hit = refused["region"].iter().filter(|(k, _)| k == kind).count();
             assert_eq!(
                 hit, totals[kind],
@@ -4204,7 +4206,32 @@ mod buffer_tests {
             );
         }
 
-        // ORG is the mixed one — `Beckmann AG & Co. KG` fails on the ampersand
+        // Phone outcomes are named, not counted: no allowlist widening.
+        let phones: std::collections::BTreeSet<&str> = refused["region"]
+            .iter()
+            .filter(|(k, _)| k == "PHONE_NUMBER")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            phones,
+            [
+                "+1 202-555-0100",
+                "+44 20 7946 0958",
+                "+1 (202) 555-0100",
+                "+44.20.7946.0999",
+                "+12025550101 ext. 123",
+            ]
+            .into_iter()
+            .collect(),
+            "the international phone formats must still be refused in both places"
+        );
+        assert_eq!(
+            admitted_phones,
+            ["030 123456"],
+            "only the German national phone fixture is admitted in both places"
+        );
+
+        // ORG is mixed — `Beckmann AG & Co. KG` fails on the ampersand
         // and `Deutsche Bank` does not — so it is the type whose *members*
         // matter and not its count. **This was a count in the first version of
         // this test**, which is the aggregation this repository has been wrong
