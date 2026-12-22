@@ -120,6 +120,11 @@ def test_a_number_at_the_end_of_the_line_is_closed() -> None:
         "Call ref_030123456 today.",
         "Call SKU(030)123456 today.",
         "Call x030 123456 today.",
+        "Am 09.11.1989 war Feiertag.",
+        "Am 09/11/1989 war Feiertag.",
+        "Am 09-11-1989 war Feiertag.",
+        "Am 09 11 1989 war Feiertag.",
+        "Am 02.01.2024 war Feiertag.",
     ],
 )
 def test_non_international_and_overlong_runs_are_not_phones(text: str) -> None:

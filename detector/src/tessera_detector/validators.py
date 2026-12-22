@@ -28,6 +28,7 @@ _SEPARATORS = str.maketrans("", "", " .-")
 _EXPLICIT_EXTENSION = re.compile(
     r"(?i)[ ](?:ext(?:ension)?|xt(?:ension)?|доб|anexo)[.:]?[ ]?\d{1,20}\Z"
 )
+_GERMAN_DATE = re.compile(r"0\d[ .\-/]\d{2}[ .\-/]\d{4}\Z")
 
 
 def _clean(value: str) -> str:
@@ -105,6 +106,8 @@ def _german_national_phone(value: str) -> bool:
         return False
     base, extension = _split_explicit_extension(value)
     if any(ch.isalpha() for ch in base):
+        return False
+    if _GERMAN_DATE.fullmatch(base):
         return False
     digit_count = 0
     separators = 0
