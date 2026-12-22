@@ -4184,9 +4184,12 @@ mod buffer_tests {
         //
         // PHONE_NUMBER is a fifth type, paying for `+` and parentheses.
         // `word_characters_only` admits neither, and every international number
-        // in the corpus carries `+`. Widening the allowlist would change the
-        // rule this test exists to hold still, so a streamed substitution into
-        // a bare position or a code region refuses the number. Prose does not.
+        // in the corpus carries `+`. A German national number written with
+        // digits and a space, such as `030 123456`, uses only characters the
+        // strict rule already admits, so PHONE_NUMBER is mixed the way ORG is.
+        // Widening the allowlist would change the rule this test exists to hold
+        // still, so a streamed substitution into a bare position or a code
+        // region refuses the international forms. Prose does not.
         assert_eq!(
             kinds,
             ["DE_STEUERNUMMER", "EMAIL", "ORG", "PERSON", "PHONE_NUMBER"]
@@ -4195,7 +4198,7 @@ mod buffer_tests {
             "the set of formats a region cannot carry changed: {:#?}",
             refused["region"]
         );
-        for kind in ["EMAIL", "DE_STEUERNUMMER", "PHONE_NUMBER"] {
+        for kind in ["EMAIL", "DE_STEUERNUMMER"] {
             let hit = refused["region"].iter().filter(|(k, _)| k == kind).count();
             assert_eq!(
                 hit, totals[kind],
@@ -4227,6 +4230,25 @@ mod buffer_tests {
             .into_iter()
             .collect(),
             "the German company forms are what the ampersand costs in a region"
+        );
+
+        let phones: std::collections::BTreeSet<&str> = refused["region"]
+            .iter()
+            .filter(|(k, _)| k == "PHONE_NUMBER")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            phones,
+            [
+                "+1 (202) 555-0100",
+                "+1 202-555-0100",
+                "+12025550101 ext. 123",
+                "+44 20 7946 0958",
+                "+44.20.7946.0999",
+            ]
+            .into_iter()
+            .collect(),
+            "international phone numbers are what `+` and parentheses cost in a region"
         );
 
         // **And the apostrophe, which is what #69 was opened about, is measured
