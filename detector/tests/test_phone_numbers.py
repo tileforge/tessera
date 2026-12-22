@@ -116,6 +116,10 @@ def test_a_number_at_the_end_of_the_line_is_closed() -> None:
         "Call 0123456789 today.",
         "Call 030123456ext.12 an.",
         "Call 16412345 today.",
+        "Call SKU030123456 today.",
+        "Call ref_030123456 today.",
+        "Call SKU(030)123456 today.",
+        "Call x030 123456 today.",
     ],
 )
 def test_non_international_and_overlong_runs_are_not_phones(text: str) -> None:
