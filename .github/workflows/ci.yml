@@ -121,9 +121,8 @@ jobs:
         working-directory: gateway
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install the pinned gateway toolchain
+        run: rustup show active-toolchain
       - run: cargo fmt --check
       # --all-targets so test code is linted too: without it a stale
       # suppression in a test module survives every run, which is how one

@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Pinned rather than `stable`: the repository pins no toolchain, so a build
-# today and a build in six months are otherwise different builds.
-FROM rust:1.97-slim-trixie AS build
+# Keep the builder aligned with gateway/rust-toolchain.toml.
+FROM rust:1.100.1-slim-trixie AS build
 # openssl-sys links the system OpenSSL (see the runtime stage below for why
 # it's OpenSSL and not rustls) and needs its headers and pkg-config to find
 # them; the slim base has neither.
