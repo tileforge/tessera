@@ -89,7 +89,9 @@ def expected_model_id() -> str:
     and needs no inference session: file hashes and installed metadata only.
     """
     return ner_model_id(
-        model_cache_dir(), dependency_digest(PACKAGE_NAME), dependency_digest("gliner")
+        model_cache_dir(),
+        dependency_digest(PACKAGE_NAME),
+        dependency_digest("gliner", "onnxruntime"),
     )
 
 
