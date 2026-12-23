@@ -4091,6 +4091,7 @@ mod buffer_tests {
                 .into_iter()
                 .collect();
         let mut totals: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut admitted_phones = Vec::new();
         for line in corpus.lines() {
             let document: serde_json::Value = serde_json::from_str(line).unwrap();
             let text: Vec<char> = document["text"].as_str().unwrap().chars().collect();
@@ -4128,6 +4129,9 @@ mod buffer_tests {
                                 out, restored,
                                 "{kind} was never substituted at a {place}, so it was never judged"
                             );
+                            if kind == "PHONE_NUMBER" && place == "region" {
+                                admitted_phones.push(value.clone());
+                            }
                         }
                     }
                 }
@@ -4249,6 +4253,11 @@ mod buffer_tests {
             .into_iter()
             .collect(),
             "international phone numbers are what `+` and parentheses cost in a region"
+        );
+        assert_eq!(
+            admitted_phones,
+            ["030 123456"],
+            "only the German national phone fixture is admitted in a region"
         );
 
         // **And the apostrophe, which is what #69 was opened about, is measured

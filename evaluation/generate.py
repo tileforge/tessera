@@ -472,6 +472,14 @@ _PHONE_DOCUMENTS: list[dict[str, object]] = [
         " war Feiertag.",
         annotate=False,
     ),
+    _phone_document(
+        "phone-clean-0007",
+        "clean",
+        "",
+        "10115",
+        ".",
+        annotate=False,
+    ),
 ]
 
 
