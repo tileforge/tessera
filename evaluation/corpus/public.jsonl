@@ -140,4 +140,4 @@
 {"entities": [], "id": "phone-clean-0004", "lang": "clean", "text": "Prefix 0049 30 123456 is not national form."}
 {"entities": [], "id": "phone-clean-0005", "lang": "clean", "text": "Reference SKU030123456 today."}
 {"entities": [], "id": "phone-clean-0006", "lang": "clean", "text": "Am 09.11.1989 war Feiertag."}
-{"entities": [], "id": "phone-clean-0007", "lang": "clean", "text": "PLZ 10115."}
+{"entities": [], "id": "phone-clean-0007", "lang": "clean", "text": "10115."}
