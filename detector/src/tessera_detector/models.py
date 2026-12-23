@@ -235,9 +235,9 @@ def _transitive_requirements(root: str) -> set[str]:
     return seen
 
 
-def dependency_digest(root: str) -> str:
-    """A digest over the installed versions of `root` and everything it
-    depends on, transitively — declared in package metadata, not read from
+def dependency_digest(*roots: str) -> str:
+    """A digest over the installed versions of `roots` and everything they
+    depend on, transitively — declared in package metadata, not read from
     which modules this process happened to import.
 
     A rebuild that moves GLiNER, onnxruntime or the tokenizer library to a
@@ -248,7 +248,7 @@ def dependency_digest(root: str) -> str:
     `REQUIRED_ARTIFACTS` already made once in this file: correct today,
     silently under-covering the day someone adds a dependency GLiNER pulls
     in transitively. Walking the declared dependency tree instead means a
-    new one is picked up the next time it appears in `gliner`'s own
+    new one is picked up the next time it appears in a named root's own
     metadata (or that of anything it depends on), with nothing here to
     update by hand.
 
@@ -271,13 +271,20 @@ def dependency_digest(root: str) -> str:
     genuinely dependency-free package, and from a typo in `root`. Neither
     should look like "these are the dependencies: none."
 
-    Boundary, stated rather than left implicit: this covers what `root`'s
-    distribution *declares*, transitively. A package imported at runtime
-    but never declared as a dependency — by `root` or anything in its
-    tree — would be missed, the mirror image of the gap the `sys.modules`
-    approach had. Nothing in GLiNER's own dependency tree does that today.
+    Boundary, stated rather than left implicit: this covers what each
+    root's distribution *declares*, transitively. A package imported at
+    runtime but never declared as a dependency — by a root or anything in
+    its tree — would be missed, the mirror image of the gap the
+    `sys.modules` approach had. GLiNER 0.2.30 declares `onnxruntime` only
+    behind `extra == "onnx"`, and this project loads the ONNX graph, so
+    the recognizer names `onnxruntime` as a second root.
     """
-    versions = {name: metadata.version(name) for name in _transitive_requirements(root)}
+    if not roots:
+        raise TypeError("dependency_digest() requires at least one root")
+    names: set[str] = set()
+    for root in roots:
+        names |= _transitive_requirements(root)
+    versions = {name: metadata.version(name) for name in names}
     digest = hashlib.sha256()
     for name in sorted(versions):
         digest.update(f"{name}=={versions[name]}".encode())
