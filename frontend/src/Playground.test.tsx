@@ -244,7 +244,7 @@ describe('local detector playground', () => {
     expect(coverage).toHaveTextContent(/National numbers from any other country, and a 00 prefix, stay outside this coverage/)
     expect(coverage).toHaveTextContent(/ext\. 123 is masked with the number/)
     expect(coverage).toHaveTextContent(/when a space separates the label/)
-    expect(coverage).toHaveTextContent(/\+12025550100ext\.123/)
+    expect(coverage).toHaveTextContent(/\+12025550100ext\.123, keeps the whole number outside this coverage/)
     await user.click(screen.getByRole('button', { name: /Clear/i }))
     expect(coverage).toBeVisible()
   })

@@ -120,11 +120,24 @@ def test_a_number_at_the_end_of_the_line_is_closed() -> None:
         "Call ref_030123456 today.",
         "Call SKU(030)123456 today.",
         "Call x030 123456 today.",
+        "Reference SKU030123456 today.",
+        "Reference ref_030123456 today.",
+        "Reference Ж030123456 today.",
+        "Reference e\u0301030123456 today.",
+        "Reference \uff33030123456 today.",
+        "Reference SKU(030)123456 today.",
+        "Reference ref_(030) 123456 today.",
+        "Reference Ж(030)123456 today.",
+        "Reference 030123456SKU today.",
+        "Reference 030123456_ today.",
+        "Reference 030123456Ж today.",
         "Am 09.11.1989 war Feiertag.",
         "Am 09/11/1989 war Feiertag.",
         "Am 09-11-1989 war Feiertag.",
         "Am 09 11 1989 war Feiertag.",
         "Am 02.01.2024 war Feiertag.",
+        "PLZ 10115",
+        "10115",
     ],
 )
 def test_non_international_and_overlong_runs_are_not_phones(text: str) -> None:
@@ -176,6 +189,27 @@ def test_a_german_national_number_is_a_phone(number: str) -> None:
     text = f"Ruf {number} an."
     span = _assert_phone(text, number)
     assert text[span.end :].startswith(" an.")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "number", "suffix"),
+    [
+        ("", "030123456", ""),
+        ("Tel:", "030123456", "."),
+        ("(", "030123456", ")"),
+        ("Ruf ", "(030)123456", " an."),
+        ("📞", "(030) 123456", "."),
+        ("Tel: ", "\uff08030\uff09\u00a0123456", "."),
+        ("ref_", "+12025550100", "."),
+        ("Ruf ", "09111989", " an."),
+        ("Ruf ", "0911 1989", " an."),
+        ("Pager ", "01640", "."),
+    ],
+)
+def test_phone_boundaries_keep_exact_spans(prefix: str, number: str, suffix: str) -> None:
+    text = prefix + number + suffix
+    span = _assert_phone(text, number)
+    assert (span.start, span.end) == (len(prefix), len(prefix) + len(number))
 
 
 def test_a_german_national_number_keeps_its_labeled_extension() -> None:
