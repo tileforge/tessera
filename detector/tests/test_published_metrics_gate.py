@@ -13,6 +13,7 @@ from tessera_detector.version import detector_version
 # agreement logic rather than the weights, so the identity is stubbed — and
 # `test_refuses_other_weights` asserts the comparison against it still happens.
 MODEL_ID = "probe-weights#probe-deps"
+_EXPECTED_MODEL_ID = gate.expected_model_id
 
 
 @pytest.fixture(autouse=True)
@@ -126,6 +127,16 @@ def test_refuses_another_evaluator(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     measurement = _measurement()
     measurement["evaluator_sha256"] = "0" * 64
     assert _run(tmp_path, measurement, monkeypatch) == 1
+
+
+@pytest.mark.ner
+def test_expected_model_id_matches_the_detector_that_measures() -> None:
+    pytest.importorskip("gliner")
+    from tessera_detector.models import find_model
+
+    if find_model() is None:
+        pytest.skip("no NER weights: run `make model` or set TESSERA_NER_MODEL")
+    assert _EXPECTED_MODEL_ID() == build_detector(ner=True).model_id
 
 
 def test_refuses_when_the_weights_identity_cannot_be_established(

@@ -703,13 +703,13 @@ class GlinerRecognizer:
         self._model = GLiNER.from_pretrained(
             str(model_path), load_onnx_model=True, onnx_model_file=ONNX_MODEL_FILE
         )
-        # "gliner" here is the PyPI distribution name (unrelated to
-        # MODEL_NAME, which names the weights), the root `dependency_digest`
-        # walks transitively through installed package metadata — not a
-        # snapshot of what this process happened to import, which a second
-        # construction here would find already loaded. See its own
-        # docstring for what that distinction fixes.
-        self.dependency_digest = dependency_digest("gliner")
+        # "gliner" and "onnxruntime" here are the PyPI distribution names
+        # (unrelated to MODEL_NAME, which names the weights), the roots
+        # `dependency_digest` walks transitively through installed package
+        # metadata — not a snapshot of what this process happened to
+        # import, which a second construction here would find already
+        # loaded. See its own docstring for what that distinction fixes.
+        self.dependency_digest = dependency_digest("gliner", "onnxruntime")
         # **A copy, and the copy is the fix.** This used to be the very object
         # GLiNER tokenizes with, and sharing it makes the service fail under
         # concurrent requests: `api.detect` is a sync route, so Starlette runs

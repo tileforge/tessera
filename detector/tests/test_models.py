@@ -273,6 +273,37 @@ def test_transitive_requirements_includes_a_real_dependency() -> None:
     assert "pydantic-core" in _transitive_requirements("pydantic")
 
 
+@pytest.mark.ner
+def test_gliner_dependency_tree_does_not_declare_onnxruntime() -> None:
+    pytest.importorskip("gliner")
+    assert "onnxruntime" not in _transitive_requirements("gliner")
+
+
+@pytest.mark.ner
+def test_ner_dependency_digest_includes_onnxruntime() -> None:
+    pytest.importorskip("gliner")
+    pytest.importorskip("onnxruntime")
+    assert dependency_digest("gliner") != dependency_digest("gliner", "onnxruntime")
+
+
+@pytest.mark.ner
+def test_changing_onnxruntime_version_changes_the_ner_dependency_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("gliner")
+    pytest.importorskip("onnxruntime")
+    before = dependency_digest("gliner", "onnxruntime")
+    real_version = metadata.version
+
+    def version_with_moved_onnxruntime(name: str) -> str:
+        if _normalize_distribution_name(name) == "onnxruntime":
+            return "0.0.0-test"
+        return real_version(name)
+
+    monkeypatch.setattr(metadata, "version", version_with_moved_onnxruntime)
+    assert dependency_digest("gliner", "onnxruntime") != before
+
+
 def test_transitive_requirements_excludes_extras() -> None:
     # pydantic declares `email-validator` only behind `extra == "email"`,
     # which nothing in this project activates — a plain install never
