@@ -275,7 +275,7 @@ def dependency_digest(*roots: str) -> str:
     root's distribution *declares*, transitively. A package imported at
     runtime but never declared as a dependency — by a root or anything in
     its tree — would be missed, the mirror image of the gap the
-    `sys.modules` approach had. GLiNER 0.2.30 declares `onnxruntime` only
+    `sys.modules` approach had. GLiNER 0.2.31 declares `onnxruntime` only
     behind `extra == "onnx"`, and this project loads the ONNX graph, so
     the recognizer names `onnxruntime` as a second root.
     """
