@@ -33,7 +33,7 @@ serve = [
     "httpx>=0.28",
 ]
 ner = [
-    "gliner>=0.2.30",
+    "gliner>=0.2.31",
     "onnxruntime>=1.20",
     "huggingface-hub>=0.28",
     # gliner's own dependency, named here only so the CPU-index pin below
