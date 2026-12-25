@@ -899,7 +899,7 @@ impl<'a> StreamRestorer<'a> {
                             .keys()
                             .any(|key| self.buffers.contains_key(key))
                         {
-                            self.deferred_open.push(temporary);
+                            self.defer_open(temporary)?;
                         } else {
                             self.defer_output(&temporary.event.render())?;
                         }
@@ -933,6 +933,10 @@ impl<'a> StreamRestorer<'a> {
             if released_previous {
                 out.push_str(&std::mem::take(&mut self.deferred_documents));
             }
+            if let Some(pending) = &self.pending {
+                let slots = pending.slots.clone();
+                out.push_str(&self.take_deferred_open_matching(&slots));
+            }
             if terminates == Terminates::Nothing {
                 return Ok(out);
             }
@@ -965,7 +969,9 @@ impl<'a> StreamRestorer<'a> {
         if self.pending.is_some() {
             released
         } else {
-            self.release(released)
+            let mut out = self.release(released);
+            out.push_str(&self.take_ready_deferred_open());
+            out
         }
     }
 
@@ -996,25 +1002,56 @@ impl<'a> StreamRestorer<'a> {
         Ok(leftover)
     }
 
-    fn render_completed_deferred_open(&mut self) -> Result<(), StreamError> {
+    fn defer_open(&mut self, pending: Pending) -> Result<(), StreamError> {
+        let held = self
+            .deferred_open
+            .iter()
+            .map(|pending| pending.event.render().len())
+            .sum::<usize>();
+        if self
+            .deferred_documents
+            .len()
+            .saturating_add(held)
+            .saturating_add(pending.event.render().len())
+            > MAX_DEFERRED_BYTES
+        {
+            return Err(StreamError::Stalled);
+        }
+        self.deferred_open.push(pending);
+        Ok(())
+    }
+
+    fn take_deferred_open_matching(&mut self, slots: &BTreeMap<String, String>) -> String {
+        let mut out = String::new();
         let mut still_open = Vec::new();
-        let mut completed = Vec::new();
         for pending in self.deferred_open.drain(..) {
-            if pending
-                .slots
-                .keys()
-                .any(|key| self.buffers.contains_key(key))
-            {
-                still_open.push(pending);
+            if pending.slots.keys().any(|key| slots.contains_key(key)) {
+                out.push_str(&pending.event.render());
             } else {
-                completed.push(pending.event.render());
+                still_open.push(pending);
             }
         }
         self.deferred_open = still_open;
-        for rendered in completed {
-            self.defer_output(&rendered)?;
+        out
+    }
+
+    fn take_ready_deferred_open(&mut self) -> String {
+        let mut out = String::new();
+        let mut still_open = Vec::new();
+        for pending in self.deferred_open.drain(..) {
+            if pending.slots.is_empty()
+                || !pending
+                    .slots
+                    .keys()
+                    .any(|key| self.buffers.contains_key(key))
+            {
+                out.push_str(&pending.event.render());
+            } else {
+                still_open.push(pending);
+            }
         }
-        Ok(())
+        self.deferred_open = still_open;
+        out
     }
 
     fn pending_survives_foreign_finish(
@@ -1214,7 +1251,6 @@ impl<'a> StreamRestorer<'a> {
         }
         self.buffers.retain(|key, _| !ends(key));
         remainders = self.place_deferred_remainders(remainders)?;
-        self.render_completed_deferred_open()?;
 
         if let Some(pending) = &self.pending {
             let pending_ends = pending.slots.keys().any(ends);
@@ -1928,6 +1964,24 @@ mod restorer_tests {
     }
 
     #[test]
+    fn a_deferred_text_event_still_precedes_a_later_delta_of_the_same_run() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "ab", "{rendered}");
+    }
+
+    #[test]
     fn a_deferred_open_text_event_still_receives_its_later_remainder() {
         let mapping = mapped();
         let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
@@ -1991,6 +2045,34 @@ mod restorer_tests {
                 break;
             }
             if index > (MAX_DEFERRED_BYTES / arguments.len()) + 2 {
+                break;
+            }
+        }
+        assert!(matches!(error, Some(StreamError::Stalled)), "{error:?}");
+    }
+
+    #[test]
+    fn deferred_open_events_cannot_grow_without_bound() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+            .unwrap();
+        let text = "x".repeat(8 << 10);
+        let mut error = None;
+        for index in 1.. {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"choices":[
+                    {"index":1,"delta":{"content": text}},
+                    {"index":2,"delta":{},"finish_reason":"stop"}
+                ]})
+            );
+            if let Err(failure) = restorer.push(event.as_bytes()) {
+                error = Some(failure);
+                break;
+            }
+            if index > (MAX_DEFERRED_BYTES / text.len()) + 2 {
                 break;
             }
         }
