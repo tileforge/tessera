@@ -672,10 +672,13 @@ impl<'a> StreamRestorer<'a> {
             }
         }
         match self.flush(&Terminates::All) {
-            Ok((released, documents)) => {
-                out.push_str(&self.release_flushed(released, documents)?);
-                Ok(out)
-            }
+            Ok((released, documents)) => match self.release_flushed(released, documents) {
+                Ok(rendered) => {
+                    out.push_str(&rendered);
+                    Ok(out)
+                }
+                Err(error) => Err(self.keep(out, error)),
+            },
             // The final flush can fail on a run it cannot place. What was
             // rendered before it is still correct.
             Err(error) => Err(self.keep(out, error)),
@@ -694,8 +697,8 @@ impl<'a> StreamRestorer<'a> {
             let mut out = self.release_flushed(released, documents)?;
             if self.pending.is_none() && self.deferred.is_empty() {
                 out.push_str(&event.render());
-            } else {
-                self.defer_output(&event.render())?;
+            } else if let Err(error) = self.defer_output(&event.render()) {
+                return Err(self.keep(out, error));
             }
             return Ok(out);
         }
@@ -721,7 +724,9 @@ impl<'a> StreamRestorer<'a> {
             let (released, documents) = self.flush(&terminates)?;
             let mut out = self.release_flushed(released, documents)?;
             if self.pending.is_some() || !self.deferred.is_empty() {
-                self.defer_output(&event.render())?;
+                if let Err(error) = self.defer_output(&event.render()) {
+                    return Err(self.keep(out, error));
+                }
             } else {
                 out.push_str(&event.render());
             }
@@ -940,14 +945,17 @@ impl<'a> StreamRestorer<'a> {
             }
             if !self.deferred.is_empty() {
                 if let Some(pending) = self.pending.take() {
-                    if pending
+                    let deferred = if pending
                         .slots
                         .keys()
                         .any(|key| self.buffers.contains_key(key))
                     {
-                        self.defer_open(pending)?;
+                        self.defer_open(pending)
                     } else {
-                        self.defer_output(&pending.event.render())?;
+                        self.defer_output(&pending.event.render())
+                    };
+                    if let Err(error) = deferred {
+                        return Err(self.keep(out, error));
                     }
                 }
             }
@@ -966,8 +974,12 @@ impl<'a> StreamRestorer<'a> {
                 out.push_str(&documents);
                 out.push_str(&current);
             } else {
-                self.defer_output(&documents)?;
-                self.defer_output(&current)?;
+                if let Err(error) = self.defer_output(&documents) {
+                    return Err(self.keep(out, error));
+                }
+                if let Err(error) = self.defer_output(&current) {
+                    return Err(self.keep(out, error));
+                }
             }
             Ok(out)
         }
@@ -1000,8 +1012,8 @@ impl<'a> StreamRestorer<'a> {
         out.push_str(&self.drain_deferred(None));
         if self.deferred.is_empty() {
             out.push_str(&documents);
-        } else {
-            self.defer_output(&documents)?;
+        } else if let Err(error) = self.defer_output(&documents) {
+            return Err(self.keep(out, error));
         }
         Ok(out)
     }
@@ -2246,6 +2258,43 @@ mod restorer_tests {
             }
         }
         assert!(matches!(error, Some(StreamError::Stalled)), "{error:?}");
+    }
+
+    #[test]
+    fn a_stalled_defer_still_salvages_the_event_it_already_released() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+            .unwrap();
+        let text = "x".repeat(8 << 10);
+        for _ in 0.. {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"choices":[
+                    {"index":1,"delta":{"content": text}},
+                    {"index":2,"delta":{},"finish_reason":"stop"}
+                ]})
+            );
+            if restorer.push(event.as_bytes()).is_err() {
+                panic!("deferred queue stalled before the releasing event");
+            }
+            if restorer.deferred_bytes() + text.len() > MAX_DEFERRED_BYTES {
+                break;
+            }
+        }
+        let error = restorer
+            .push(
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"index":3,"delta":{"content": text}}]})
+                )
+                .as_bytes(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, StreamError::Stalled), "{error}");
+        let salvaged = restorer.salvage();
+        assert_eq!(text_for_choice(&salvaged, 0), "hello");
     }
 
     /// Concatenate every Anthropic text delta the client would have seen.
