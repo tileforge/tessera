@@ -523,6 +523,7 @@ pub struct StreamRestorer<'a> {
     queued_bytes: usize,
     /// Output that was already safe to serve when a failure stopped the stream.
     salvage: String,
+    deferred_documents: String,
     /// Threaded to every buffer this restorer opens. Set once from the request
     /// and never from anything the response says.
     format: crate::mapping::ClientFormat,
@@ -601,6 +602,7 @@ impl<'a> StreamRestorer<'a> {
             queued: Vec::new(),
             queued_bytes: 0,
             salvage: String::new(),
+            deferred_documents: String::new(),
             format,
             groups: 0,
         }
@@ -645,6 +647,7 @@ impl<'a> StreamRestorer<'a> {
             out.push_str(&pending.event.render());
         }
         out.push_str(&self.release(String::new()));
+        out.push_str(&std::mem::take(&mut self.deferred_documents));
         out
     }
 
@@ -658,7 +661,7 @@ impl<'a> StreamRestorer<'a> {
         }
         match self.flush(&Terminates::All) {
             Ok((released, documents)) => {
-                out.push_str(&self.release(released));
+                out.push_str(&self.release_flushed(released));
                 out.push_str(&documents);
                 Ok(out)
             }
@@ -677,7 +680,7 @@ impl<'a> StreamRestorer<'a> {
         }
         if data == "[DONE]" {
             let (released, documents) = self.flush(&Terminates::All)?;
-            let mut out = self.release(released);
+            let mut out = self.release_flushed(released);
             out.push_str(&documents);
             out.push_str(&event.render());
             return Ok(out);
@@ -702,7 +705,7 @@ impl<'a> StreamRestorer<'a> {
                 return self.hold(event);
             }
             let (released, documents) = self.flush(&terminates)?;
-            let mut out = self.release(released);
+            let mut out = self.release_flushed(released);
             out.push_str(&documents);
             out.push_str(&event.render());
             return Ok(out);
@@ -825,7 +828,7 @@ impl<'a> StreamRestorer<'a> {
                 return Ok(String::new());
             }
             let (released, documents) = self.flush(&terminates)?;
-            let mut out = self.release(released);
+            let mut out = self.release_flushed(released);
             out.push_str(&documents);
             return Ok(out);
         }
@@ -903,6 +906,14 @@ impl<'a> StreamRestorer<'a> {
         }
         self.queued.push(event);
         Ok(String::new())
+    }
+
+    fn release_flushed(&mut self, released: String) -> String {
+        if self.pending.is_some() {
+            released
+        } else {
+            self.release(released)
+        }
     }
 
     /// Everything held behind the event just released.
@@ -1081,6 +1092,18 @@ impl<'a> StreamRestorer<'a> {
         }
         self.buffers.retain(|key, _| !ends(key));
 
+        if let Some(pending) = &self.pending {
+            let pending_ends = pending.slots.keys().any(ends);
+            let remainder_belongs = remainders
+                .iter()
+                .any(|(key, _)| pending.slots.contains_key(key));
+            if !pending_ends && !remainder_belongs {
+                self.deferred_documents.push_str(&documents);
+                return Ok((String::new(), String::new()));
+            }
+        }
+
+        let documents = std::mem::take(&mut self.deferred_documents) + &documents;
         let Some(mut pending) = self.pending.take() else {
             // Restored text with nowhere to go is not dropped quietly.
             if let Some((key, _)) = remainders.first() {
@@ -1618,6 +1641,56 @@ mod restorer_tests {
             .unwrap();
         let error = restorer.push(b"data: [DONE]\n\n").unwrap_err();
         assert!(matches!(error, StreamError::Unplaceable(_)), "{error}");
+    }
+
+    #[test]
+    fn another_choices_end_does_not_release_this_choices_waiting_event() {
+        // Choice 0 ends with a held `[`. Choice 1 finishes first. That finish
+        // must not release choice 0's waiting event, or the `[` has nowhere to
+        // go when choice 0 itself ends.
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+        let (name, arguments) = tool_call_for_choice(&rendered, 1);
+        assert_eq!(name, "g", "{rendered}");
+        assert_eq!(arguments, "{}", "{rendered}");
+    }
+
+    #[test]
+    fn a_document_closed_while_another_choice_is_held_still_follows_the_queued_event() {
+        // The held event stays held, so a keepalive queued behind it stays
+        // behind it too. The document waits with them and goes out after both.
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[],\"comment\":\"keepalive\"}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+        let held = rendered
+            .find("\"index\":0")
+            .expect("choice 0 event missing");
+        let keepalive = rendered.find("keepalive").expect("keepalive dropped");
+        let document = rendered.find("\"name\":\"g\"").expect("tool call dropped");
+        assert!(
+            held < keepalive && keepalive < document,
+            "a document overtook the held event or the keepalive queued before it: {rendered}"
+        );
     }
 
     /// Concatenate every Anthropic text delta the client would have seen.
