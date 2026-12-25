@@ -164,6 +164,8 @@ pub const MAX_HELD: usize = 64;
 /// them is not.
 pub const MAX_TOOL_DOCUMENT_BYTES: usize = 256 << 10;
 
+pub const MAX_DEFERRED_BYTES: usize = MAX_TOOL_DOCUMENT_BYTES * MAX_ACTIVE_RUNS;
+
 /// Restores placeholders in text arriving piece by piece. A placeholder
 /// matching `[TYPE_N]` contains no `[`, so only the text from the last `[` with
 /// no `]` after it can begin one; everything before that point is complete and
@@ -706,8 +708,12 @@ impl<'a> StreamRestorer<'a> {
             }
             let (released, documents) = self.flush(&terminates)?;
             let mut out = self.release_flushed(released);
-            out.push_str(&documents);
-            out.push_str(&event.render());
+            if self.pending.is_some() {
+                self.defer_output(&event.render())?;
+            } else {
+                out.push_str(&documents);
+                out.push_str(&event.render());
+            }
             return Ok(out);
         }
 
@@ -876,10 +882,14 @@ impl<'a> StreamRestorer<'a> {
             event,
             slots: carried,
         });
+        let released_previous = previous.is_some();
         let released = previous
             .map(|pending| pending.event.render())
             .unwrap_or_default();
         let mut out = self.release(released);
+        if released_previous {
+            out.push_str(&std::mem::take(&mut self.deferred_documents));
+        }
         let terminates = self.provider.stream_terminates(&parsed);
         if terminates == Terminates::Nothing {
             return Ok(out);
@@ -914,6 +924,14 @@ impl<'a> StreamRestorer<'a> {
         } else {
             self.release(released)
         }
+    }
+
+    fn defer_output(&mut self, chunk: &str) -> Result<(), StreamError> {
+        if self.deferred_documents.len().saturating_add(chunk.len()) > MAX_DEFERRED_BYTES {
+            return Err(StreamError::Stalled);
+        }
+        self.deferred_documents.push_str(chunk);
+        Ok(())
     }
 
     /// Everything held behind the event just released.
@@ -1098,7 +1116,11 @@ impl<'a> StreamRestorer<'a> {
                 .iter()
                 .any(|(key, _)| pending.slots.contains_key(key));
             if !pending_ends && !remainder_belongs {
-                self.deferred_documents.push_str(&documents);
+                if let Some((key, _)) = remainders.first() {
+                    self.salvage.push_str(&documents);
+                    return Err(StreamError::Unplaceable(key.clone()));
+                }
+                self.defer_output(&documents)?;
                 return Ok((String::new(), String::new()));
             }
         }
@@ -1691,6 +1713,101 @@ mod restorer_tests {
             held < keepalive && keepalive < document,
             "a document overtook the held event or the keepalive queued before it: {rendered}"
         );
+    }
+
+    #[test]
+    fn a_later_finish_reason_still_follows_the_deferred_tool_call() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        let call = rendered.find("\"name\":\"g\"").expect("tool call dropped");
+        let finish = rendered
+            .find("\"finish_reason\":\"tool_calls\"")
+            .expect("finish_reason dropped");
+        assert!(
+            call < finish,
+            "finish_reason went out before the tool call it closes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_remainder_from_another_choice_is_not_dropped_while_this_choice_is_held() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"[\"}}]}\n\n")
+            .unwrap();
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+            .unwrap();
+        let error = restorer
+            .push(
+                b"data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            )
+            .unwrap_err();
+        assert!(matches!(error, StreamError::Unplaceable(_)), "{error}");
+    }
+
+    #[test]
+    fn a_later_content_block_stop_still_follows_the_deferred_tool_delta() {
+        use crate::provider::Anthropic;
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&Anthropic, &mapping);
+        let mut body = sse(
+            "content_block_delta",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":\
+             {\"type\":\"text_delta\",\"text\":\"[\"}}",
+        );
+        body.push_str(&tool_block(1, &["{}"]));
+        body.push_str(&block_stop(1));
+        body.push_str(&block_stop(0));
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        let document = rendered
+            .find("partial_json")
+            .unwrap_or_else(|| panic!("tool delta dropped: {rendered}"));
+        let stop = rendered
+            .find("content_block_stop")
+            .unwrap_or_else(|| panic!("content_block_stop dropped: {rendered}"));
+        assert!(
+            document < stop,
+            "content_block_stop went out before the tool delta it closes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn deferred_documents_cannot_grow_without_bound() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n")
+            .unwrap();
+        let arguments = format!("{{\"k\":\"{}\"}}", "x".repeat(8 << 10));
+        let mut error = None;
+        for index in 0.. {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":1,"delta":{"tool_calls":[{"index":index,"id":"c","type":"function","function":{"name":"g","arguments":arguments}}]},"finish_reason":"tool_calls"}]})
+            );
+            if let Err(failure) = restorer.push(event.as_bytes()) {
+                error = Some(failure);
+                break;
+            }
+            if index > (MAX_DEFERRED_BYTES / arguments.len()) + 2 {
+                break;
+            }
+        }
+        assert!(matches!(error, Some(StreamError::Stalled)), "{error:?}");
     }
 
     /// Concatenate every Anthropic text delta the client would have seen.
