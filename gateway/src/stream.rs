@@ -931,6 +931,7 @@ impl<'a> StreamRestorer<'a> {
                 .unwrap_or_default();
             let mut out = self.release(released);
             if released_previous {
+                out.push_str(&self.take_ready_deferred_open());
                 out.push_str(&std::mem::take(&mut self.deferred_documents));
             }
             if let Some(pending) = &self.pending {
@@ -989,9 +990,16 @@ impl<'a> StreamRestorer<'a> {
     ) -> Result<Vec<(String, String)>, StreamError> {
         let mut leftover = Vec::new();
         for remainder in remainders {
-            if let Some(pending) = self
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.slots.contains_key(&remainder.0))
+            {
+                leftover.push(remainder);
+            } else if let Some(pending) = self
                 .deferred_open
                 .iter_mut()
+                .rev()
                 .find(|pending| pending.slots.contains_key(&remainder.0))
             {
                 place(pending, vec![remainder])?;
@@ -1611,6 +1619,47 @@ mod restorer_tests {
         out
     }
 
+    fn choice_content_offset(rendered: &str, index: u64, content: &str) -> usize {
+        choice_event_offset(rendered, index, |choice| {
+            choice.pointer("/delta/content").and_then(Value::as_str) == Some(content)
+        })
+        .unwrap_or_else(|| panic!("choice {index} content {content:?} missing: {rendered}"))
+    }
+
+    fn choice_finish_offset(rendered: &str, index: u64) -> usize {
+        choice_event_offset(rendered, index, |choice| {
+            choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some()
+        })
+        .unwrap_or_else(|| panic!("choice {index} finish_reason missing: {rendered}"))
+    }
+
+    fn choice_event_offset(
+        rendered: &str,
+        index: u64,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Option<usize> {
+        let mut offset = 0;
+        for line in rendered.split_inclusive('\n') {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if let Ok(value) = serde_json::from_str::<Value>(data.trim_end()) {
+                    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+                        if choices.iter().any(|choice| {
+                            choice.get("index").and_then(Value::as_u64) == Some(index)
+                                && matches(choice)
+                        }) {
+                            return Some(offset);
+                        }
+                    }
+                }
+            }
+            offset += line.len();
+        }
+        None
+    }
+
     #[test]
     fn interleaved_choices_do_not_share_a_hold_back_buffer() {
         // With `n > 1` each chunk carries one choice at array position 0. Keying
@@ -1996,6 +2045,65 @@ mod restorer_tests {
         rendered.push_str(&restorer.finish().unwrap());
         assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
         assert_eq!(text_for_choice(&rendered, 1), "[", "{rendered}");
+    }
+
+    #[test]
+    fn a_later_deferred_delta_receives_the_remainder_for_its_run() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b[\"}},{\"index\":3,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "ab[", "{rendered}");
+    }
+
+    #[test]
+    fn a_finishing_delta_keeps_its_own_remainder_ahead_of_an_earlier_deferred_carrier() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b[\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "ab[", "{rendered}");
+    }
+
+    #[test]
+    fn a_completed_deferred_choice_still_precedes_its_finish_reason() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hellob", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "a", "{rendered}");
+        let text = choice_content_offset(&rendered, 1, "a");
+        let finish = choice_finish_offset(&rendered, 1);
+        assert!(
+            text < finish,
+            "choice 1 finish_reason went out before its deferred text: {rendered}"
+        );
     }
 
     #[test]
