@@ -887,11 +887,16 @@ impl<'a> StreamRestorer<'a> {
             });
             match self.flush(&terminates) {
                 Ok((released, documents)) => {
-                    self.pending = held;
-                    if !documents.is_empty() {
-                        self.defer_output(&documents)?;
+                    if let Some(temporary) = self.pending.take() {
+                        self.pending = held;
+                        self.defer_output(&temporary.event.render())?;
+                    } else {
+                        self.pending = held;
+                        if !documents.is_empty() {
+                            self.defer_output(&documents)?;
+                        }
+                        self.defer_output(&released)?;
                     }
-                    self.defer_output(&released)?;
                     Ok(String::new())
                 }
                 Err(error) => {
@@ -1848,6 +1853,23 @@ mod restorer_tests {
         rendered.push_str(&restorer.finish().unwrap());
         assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
         assert_eq!(text_for_choice(&rendered, 1), "[", "{rendered}");
+    }
+
+    #[test]
+    fn a_foreign_finish_beside_another_choices_text_keeps_that_text() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"world\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "world", "{rendered}");
     }
 
     #[test]
