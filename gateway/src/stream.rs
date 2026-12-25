@@ -6,7 +6,7 @@
 //! offsets, including the middle of a UTF-8 character. Restoring per chunk
 //! would emit `[PER` to the client and never recognize the token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 
 use axum::body::{Body, Bytes};
@@ -525,7 +525,8 @@ pub struct StreamRestorer<'a> {
     queued_bytes: usize,
     /// Output that was already safe to serve when a failure stopped the stream.
     salvage: String,
-    deferred: Vec<Deferred>,
+    deferred: VecDeque<Deferred>,
+    deferred_bytes: usize,
     /// Threaded to every buffer this restorer opens. Set once from the request
     /// and never from anything the response says.
     format: crate::mapping::ClientFormat,
@@ -609,7 +610,8 @@ impl<'a> StreamRestorer<'a> {
             queued: Vec::new(),
             queued_bytes: 0,
             salvage: String::new(),
-            deferred: Vec::new(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
             format,
             groups: 0,
         }
@@ -660,6 +662,7 @@ impl<'a> StreamRestorer<'a> {
                 Deferred::Closed(chunk) => out.push_str(&chunk),
             }
         }
+        self.deferred_bytes = 0;
         out
     }
 
@@ -1018,24 +1021,20 @@ impl<'a> StreamRestorer<'a> {
         Ok(out)
     }
 
+    #[cfg(test)]
     fn deferred_bytes(&self) -> usize {
-        self.deferred
-            .iter()
-            .map(|item| match item {
-                Deferred::Open(pending) => pending.event.render().len(),
-                Deferred::Closed(chunk) => chunk.len(),
-            })
-            .sum()
+        self.deferred_bytes
     }
 
     fn defer_output(&mut self, chunk: &str) -> Result<(), StreamError> {
         if chunk.is_empty() {
             return Ok(());
         }
-        if self.deferred_bytes().saturating_add(chunk.len()) > MAX_DEFERRED_BYTES {
+        if self.deferred_bytes.saturating_add(chunk.len()) > MAX_DEFERRED_BYTES {
             return Err(StreamError::Stalled);
         }
-        self.deferred.push(Deferred::Closed(chunk.to_owned()));
+        self.deferred_bytes += chunk.len();
+        self.deferred.push_back(Deferred::Closed(chunk.to_owned()));
         Ok(())
     }
 
@@ -1054,7 +1053,10 @@ impl<'a> StreamRestorer<'a> {
             } else if let Some(Deferred::Open(pending)) = self.deferred.iter_mut().rev().find(|item| {
                 matches!(item, Deferred::Open(pending) if pending.slots.contains_key(&remainder.0))
             }) {
+                let before = pending.event.render().len();
                 place(pending, vec![remainder])?;
+                let after = pending.event.render().len();
+                self.deferred_bytes = self.deferred_bytes.saturating_sub(before) + after;
             } else {
                 leftover.push(remainder);
             }
@@ -1063,28 +1065,20 @@ impl<'a> StreamRestorer<'a> {
     }
 
     fn defer_open(&mut self, pending: Pending) -> Result<(), StreamError> {
-        if self
-            .deferred_bytes()
-            .saturating_add(pending.event.render().len())
-            > MAX_DEFERRED_BYTES
-        {
+        let len = pending.event.render().len();
+        if self.deferred_bytes.saturating_add(len) > MAX_DEFERRED_BYTES {
             return Err(StreamError::Stalled);
         }
-        self.deferred.push(Deferred::Open(pending));
+        self.deferred_bytes += len;
+        self.deferred.push_back(Deferred::Open(pending));
         Ok(())
     }
 
     fn drain_deferred(&mut self, matching: Option<&BTreeMap<String, String>>) -> String {
         let mut out = String::new();
-        let mut kept = Vec::new();
-        let mut blocked = false;
-        for item in self.deferred.drain(..) {
-            if blocked {
-                kept.push(item);
-                continue;
-            }
-            match item {
-                Deferred::Closed(chunk) => out.push_str(&chunk),
+        while let Some(item) = self.deferred.front() {
+            let releasable = match item {
+                Deferred::Closed(_) => true,
                 Deferred::Open(pending) => {
                     let ready = pending.slots.is_empty()
                         || !pending
@@ -1094,16 +1088,25 @@ impl<'a> StreamRestorer<'a> {
                     let matched = matching.is_some_and(|slots| {
                         pending.slots.keys().any(|key| slots.contains_key(key))
                     });
-                    if ready || matched {
-                        out.push_str(&pending.event.render());
-                    } else {
-                        blocked = true;
-                        kept.push(Deferred::Open(pending));
-                    }
+                    ready || matched
+                }
+            };
+            if !releasable {
+                break;
+            }
+            let item = self.deferred.pop_front().expect("front checked");
+            match item {
+                Deferred::Closed(chunk) => {
+                    self.deferred_bytes = self.deferred_bytes.saturating_sub(chunk.len());
+                    out.push_str(&chunk);
+                }
+                Deferred::Open(pending) => {
+                    let rendered = pending.event.render();
+                    self.deferred_bytes = self.deferred_bytes.saturating_sub(rendered.len());
+                    out.push_str(&rendered);
                 }
             }
         }
-        self.deferred = kept;
         out
     }
 
