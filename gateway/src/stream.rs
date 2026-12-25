@@ -880,41 +880,52 @@ impl<'a> StreamRestorer<'a> {
         event.data = Some(rewritten.to_string());
         let terminates = self.provider.stream_terminates(&parsed);
         if self.pending_survives_foreign_finish(&carried, &terminates) {
-            let (released, documents) = match self.flush(&terminates) {
-                Ok(flushed) => flushed,
-                Err(error) => return Err(self.keep(String::new(), error)),
-            };
-            let mut out = self.release_flushed(released);
-            if self.pending.is_some() {
-                self.defer_output(&event.render())?;
-            } else {
-                out.push_str(&documents);
-                out.push_str(&event.render());
+            let held = self.pending.take();
+            self.pending = Some(Pending {
+                event,
+                slots: carried,
+            });
+            match self.flush(&terminates) {
+                Ok((released, documents)) => {
+                    self.pending = held;
+                    if !documents.is_empty() {
+                        self.defer_output(&documents)?;
+                    }
+                    self.defer_output(&released)?;
+                    Ok(String::new())
+                }
+                Err(error) => {
+                    if let Some(unfinished) = self.pending.take() {
+                        self.salvage.push_str(&unfinished.event.render());
+                    }
+                    self.pending = held;
+                    Err(self.keep(String::new(), error))
+                }
             }
-            return Ok(out);
+        } else {
+            let previous = self.pending.replace(Pending {
+                event,
+                slots: carried,
+            });
+            let released_previous = previous.is_some();
+            let released = previous
+                .map(|pending| pending.event.render())
+                .unwrap_or_default();
+            let mut out = self.release(released);
+            if released_previous {
+                out.push_str(&std::mem::take(&mut self.deferred_documents));
+            }
+            if terminates == Terminates::Nothing {
+                return Ok(out);
+            }
+            let (current, documents) = match self.flush(&terminates) {
+                Ok(flushed) => flushed,
+                Err(error) => return Err(self.keep(out, error)),
+            };
+            out.push_str(&documents);
+            out.push_str(&current);
+            Ok(out)
         }
-        let previous = self.pending.replace(Pending {
-            event,
-            slots: carried,
-        });
-        let released_previous = previous.is_some();
-        let released = previous
-            .map(|pending| pending.event.render())
-            .unwrap_or_default();
-        let mut out = self.release(released);
-        if released_previous {
-            out.push_str(&std::mem::take(&mut self.deferred_documents));
-        }
-        if terminates == Terminates::Nothing {
-            return Ok(out);
-        }
-        let (current, documents) = match self.flush(&terminates) {
-            Ok(flushed) => flushed,
-            Err(error) => return Err(self.keep(out, error)),
-        };
-        out.push_str(&documents);
-        out.push_str(&current);
-        Ok(out)
     }
 
     /// Keep an event that ends nothing. With something already waiting it goes
@@ -1821,6 +1832,22 @@ mod restorer_tests {
         rendered.push_str(&restorer.finish().unwrap());
         assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
         assert_eq!(text_for_choice(&rendered, 1), "hello", "{rendered}");
+    }
+
+    #[test]
+    fn a_foreign_finish_still_places_its_own_held_remainder() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"[\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "[", "{rendered}");
     }
 
     #[test]
