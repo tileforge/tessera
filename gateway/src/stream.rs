@@ -878,6 +878,21 @@ impl<'a> StreamRestorer<'a> {
         }
         let mut event = event;
         event.data = Some(rewritten.to_string());
+        let terminates = self.provider.stream_terminates(&parsed);
+        if self.pending_survives_foreign_finish(&carried, &terminates) {
+            let (released, documents) = match self.flush(&terminates) {
+                Ok(flushed) => flushed,
+                Err(error) => return Err(self.keep(String::new(), error)),
+            };
+            let mut out = self.release_flushed(released);
+            if self.pending.is_some() {
+                self.defer_output(&event.render())?;
+            } else {
+                out.push_str(&documents);
+                out.push_str(&event.render());
+            }
+            return Ok(out);
+        }
         let previous = self.pending.replace(Pending {
             event,
             slots: carried,
@@ -890,7 +905,6 @@ impl<'a> StreamRestorer<'a> {
         if released_previous {
             out.push_str(&std::mem::take(&mut self.deferred_documents));
         }
-        let terminates = self.provider.stream_terminates(&parsed);
         if terminates == Terminates::Nothing {
             return Ok(out);
         }
@@ -932,6 +946,27 @@ impl<'a> StreamRestorer<'a> {
         }
         self.deferred_documents.push_str(chunk);
         Ok(())
+    }
+
+    fn pending_survives_foreign_finish(
+        &self,
+        carried: &BTreeMap<String, String>,
+        terminates: &Terminates,
+    ) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        if *terminates == Terminates::Nothing {
+            return false;
+        }
+        let disjoint = carried.keys().all(|key| !pending.slots.contains_key(key));
+        let pending_ends = pending.slots.keys().any(|key| match terminates {
+            Terminates::All => true,
+            Terminates::Runs(keys) => keys.contains(key),
+            Terminates::Under(prefixes) => prefixes.iter().any(|prefix| key.starts_with(prefix)),
+            Terminates::Nothing => false,
+        });
+        disjoint && !pending_ends
     }
 
     /// Everything held behind the event just released.
@@ -1755,6 +1790,37 @@ mod restorer_tests {
             )
             .unwrap_err();
         assert!(matches!(error, StreamError::Unplaceable(_)), "{error}");
+    }
+
+    #[test]
+    fn an_empty_finish_from_another_choice_does_not_release_this_choices_waiting_event() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+    }
+
+    #[test]
+    fn a_finish_beside_another_choices_text_does_not_release_this_choices_waiting_event() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "hello", "{rendered}");
     }
 
     #[test]
