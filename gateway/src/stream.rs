@@ -525,8 +525,7 @@ pub struct StreamRestorer<'a> {
     queued_bytes: usize,
     /// Output that was already safe to serve when a failure stopped the stream.
     salvage: String,
-    deferred_documents: String,
-    deferred_open: Vec<Pending>,
+    deferred: Vec<Deferred>,
     /// Threaded to every buffer this restorer opens. Set once from the request
     /// and never from anything the response says.
     format: crate::mapping::ClientFormat,
@@ -582,6 +581,11 @@ struct Pending {
     slots: BTreeMap<String, String>,
 }
 
+enum Deferred {
+    Open(Pending),
+    Closed(String),
+}
+
 impl<'a> StreamRestorer<'a> {
     /// A restorer for a caller that declared nothing — see `RestoreBuffer::new`
     /// for why this is test-only.
@@ -605,8 +609,7 @@ impl<'a> StreamRestorer<'a> {
             queued: Vec::new(),
             queued_bytes: 0,
             salvage: String::new(),
-            deferred_documents: String::new(),
-            deferred_open: Vec::new(),
+            deferred: Vec::new(),
             format,
             groups: 0,
         }
@@ -651,10 +654,12 @@ impl<'a> StreamRestorer<'a> {
             out.push_str(&pending.event.render());
         }
         out.push_str(&self.release(String::new()));
-        for pending in self.deferred_open.drain(..) {
-            out.push_str(&pending.event.render());
+        for item in self.deferred.drain(..) {
+            match item {
+                Deferred::Open(pending) => out.push_str(&pending.event.render()),
+                Deferred::Closed(chunk) => out.push_str(&chunk),
+            }
         }
-        out.push_str(&std::mem::take(&mut self.deferred_documents));
         out
     }
 
@@ -668,8 +673,7 @@ impl<'a> StreamRestorer<'a> {
         }
         match self.flush(&Terminates::All) {
             Ok((released, documents)) => {
-                out.push_str(&self.release_flushed(released));
-                out.push_str(&documents);
+                out.push_str(&self.release_flushed(released, documents)?);
                 Ok(out)
             }
             // The final flush can fail on a run it cannot place. What was
@@ -687,9 +691,12 @@ impl<'a> StreamRestorer<'a> {
         }
         if data == "[DONE]" {
             let (released, documents) = self.flush(&Terminates::All)?;
-            let mut out = self.release_flushed(released);
-            out.push_str(&documents);
-            out.push_str(&event.render());
+            let mut out = self.release_flushed(released, documents)?;
+            if self.pending.is_none() && self.deferred.is_empty() {
+                out.push_str(&event.render());
+            } else {
+                self.defer_output(&event.render())?;
+            }
             return Ok(out);
         }
         // Anything else claiming to be data must parse. A truncated event that
@@ -712,11 +719,10 @@ impl<'a> StreamRestorer<'a> {
                 return self.hold(event);
             }
             let (released, documents) = self.flush(&terminates)?;
-            let mut out = self.release_flushed(released);
-            if self.pending.is_some() {
+            let mut out = self.release_flushed(released, documents)?;
+            if self.pending.is_some() || !self.deferred.is_empty() {
                 self.defer_output(&event.render())?;
             } else {
-                out.push_str(&documents);
                 out.push_str(&event.render());
             }
             return Ok(out);
@@ -839,9 +845,7 @@ impl<'a> StreamRestorer<'a> {
                 return Ok(String::new());
             }
             let (released, documents) = self.flush(&terminates)?;
-            let mut out = self.release_flushed(released);
-            out.push_str(&documents);
-            return Ok(out);
+            return self.release_flushed(released, documents);
         }
 
         // Everything in the event that is not the streamed text is restored
@@ -930,13 +934,22 @@ impl<'a> StreamRestorer<'a> {
                 .map(|pending| pending.event.render())
                 .unwrap_or_default();
             let mut out = self.release(released);
-            if released_previous {
-                out.push_str(&self.take_ready_deferred_open());
-                out.push_str(&std::mem::take(&mut self.deferred_documents));
+            if released_previous || (self.pending.is_some() && !self.deferred.is_empty()) {
+                let slots = self.pending.as_ref().map(|pending| pending.slots.clone());
+                out.push_str(&self.drain_deferred(slots.as_ref()));
             }
-            if let Some(pending) = &self.pending {
-                let slots = pending.slots.clone();
-                out.push_str(&self.take_deferred_open_matching(&slots));
+            if !self.deferred.is_empty() {
+                if let Some(pending) = self.pending.take() {
+                    if pending
+                        .slots
+                        .keys()
+                        .any(|key| self.buffers.contains_key(key))
+                    {
+                        self.defer_open(pending)?;
+                    } else {
+                        self.defer_output(&pending.event.render())?;
+                    }
+                }
             }
             if terminates == Terminates::Nothing {
                 return Ok(out);
@@ -945,8 +958,17 @@ impl<'a> StreamRestorer<'a> {
                 Ok(flushed) => flushed,
                 Err(error) => return Err(self.keep(out, error)),
             };
-            out.push_str(&documents);
-            out.push_str(&current);
+            if self.pending.is_some() {
+                return Ok(out);
+            }
+            out.push_str(&self.drain_deferred(None));
+            if self.deferred.is_empty() {
+                out.push_str(&documents);
+                out.push_str(&current);
+            } else {
+                self.defer_output(&documents)?;
+                self.defer_output(&current)?;
+            }
             Ok(out)
         }
     }
@@ -955,7 +977,7 @@ impl<'a> StreamRestorer<'a> {
     /// behind, so the provider's order survives; with nothing waiting there is
     /// nothing to wait for.
     fn hold(&mut self, event: SseEvent) -> Result<String, StreamError> {
-        if self.pending.is_none() {
+        if self.pending.is_none() && self.deferred.is_empty() {
             return Ok(event.render());
         }
         self.queued_bytes += event.render().len();
@@ -966,21 +988,42 @@ impl<'a> StreamRestorer<'a> {
         Ok(String::new())
     }
 
-    fn release_flushed(&mut self, released: String) -> String {
+    fn release_flushed(
+        &mut self,
+        released: String,
+        documents: String,
+    ) -> Result<String, StreamError> {
         if self.pending.is_some() {
-            released
-        } else {
-            let mut out = self.release(released);
-            out.push_str(&self.take_ready_deferred_open());
-            out
+            return Ok(released);
         }
+        let mut out = self.release(released);
+        out.push_str(&self.drain_deferred(None));
+        if self.deferred.is_empty() {
+            out.push_str(&documents);
+        } else {
+            self.defer_output(&documents)?;
+        }
+        Ok(out)
+    }
+
+    fn deferred_bytes(&self) -> usize {
+        self.deferred
+            .iter()
+            .map(|item| match item {
+                Deferred::Open(pending) => pending.event.render().len(),
+                Deferred::Closed(chunk) => chunk.len(),
+            })
+            .sum()
     }
 
     fn defer_output(&mut self, chunk: &str) -> Result<(), StreamError> {
-        if self.deferred_documents.len().saturating_add(chunk.len()) > MAX_DEFERRED_BYTES {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.deferred_bytes().saturating_add(chunk.len()) > MAX_DEFERRED_BYTES {
             return Err(StreamError::Stalled);
         }
-        self.deferred_documents.push_str(chunk);
+        self.deferred.push(Deferred::Closed(chunk.to_owned()));
         Ok(())
     }
 
@@ -996,12 +1039,9 @@ impl<'a> StreamRestorer<'a> {
                 .is_some_and(|pending| pending.slots.contains_key(&remainder.0))
             {
                 leftover.push(remainder);
-            } else if let Some(pending) = self
-                .deferred_open
-                .iter_mut()
-                .rev()
-                .find(|pending| pending.slots.contains_key(&remainder.0))
-            {
+            } else if let Some(Deferred::Open(pending)) = self.deferred.iter_mut().rev().find(|item| {
+                matches!(item, Deferred::Open(pending) if pending.slots.contains_key(&remainder.0))
+            }) {
                 place(pending, vec![remainder])?;
             } else {
                 leftover.push(remainder);
@@ -1011,54 +1051,47 @@ impl<'a> StreamRestorer<'a> {
     }
 
     fn defer_open(&mut self, pending: Pending) -> Result<(), StreamError> {
-        let held = self
-            .deferred_open
-            .iter()
-            .map(|pending| pending.event.render().len())
-            .sum::<usize>();
         if self
-            .deferred_documents
-            .len()
-            .saturating_add(held)
+            .deferred_bytes()
             .saturating_add(pending.event.render().len())
             > MAX_DEFERRED_BYTES
         {
             return Err(StreamError::Stalled);
         }
-        self.deferred_open.push(pending);
+        self.deferred.push(Deferred::Open(pending));
         Ok(())
     }
 
-    fn take_deferred_open_matching(&mut self, slots: &BTreeMap<String, String>) -> String {
+    fn drain_deferred(&mut self, matching: Option<&BTreeMap<String, String>>) -> String {
         let mut out = String::new();
-        let mut still_open = Vec::new();
-        for pending in self.deferred_open.drain(..) {
-            if pending.slots.keys().any(|key| slots.contains_key(key)) {
-                out.push_str(&pending.event.render());
-            } else {
-                still_open.push(pending);
+        let mut kept = Vec::new();
+        let mut blocked = false;
+        for item in self.deferred.drain(..) {
+            if blocked {
+                kept.push(item);
+                continue;
+            }
+            match item {
+                Deferred::Closed(chunk) => out.push_str(&chunk),
+                Deferred::Open(pending) => {
+                    let ready = pending.slots.is_empty()
+                        || !pending
+                            .slots
+                            .keys()
+                            .any(|key| self.buffers.contains_key(key));
+                    let matched = matching.is_some_and(|slots| {
+                        pending.slots.keys().any(|key| slots.contains_key(key))
+                    });
+                    if ready || matched {
+                        out.push_str(&pending.event.render());
+                    } else {
+                        blocked = true;
+                        kept.push(Deferred::Open(pending));
+                    }
+                }
             }
         }
-        self.deferred_open = still_open;
-        out
-    }
-
-    fn take_ready_deferred_open(&mut self) -> String {
-        let mut out = String::new();
-        let mut still_open = Vec::new();
-        for pending in self.deferred_open.drain(..) {
-            if pending.slots.is_empty()
-                || !pending
-                    .slots
-                    .keys()
-                    .any(|key| self.buffers.contains_key(key))
-            {
-                out.push_str(&pending.event.render());
-            } else {
-                still_open.push(pending);
-            }
-        }
-        self.deferred_open = still_open;
+        self.deferred = kept;
         out
     }
 
@@ -1275,7 +1308,6 @@ impl<'a> StreamRestorer<'a> {
             }
         }
 
-        let documents = std::mem::take(&mut self.deferred_documents) + &documents;
         let Some(mut pending) = self.pending.take() else {
             // Restored text with nowhere to go is not dropped quietly.
             if let Some((key, _)) = remainders.first() {
@@ -2103,6 +2135,35 @@ mod restorer_tests {
         assert!(
             text < finish,
             "choice 1 finish_reason went out before its deferred text: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_deferred_tool_call_still_precedes_a_finish_carried_by_another_choice() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":2,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 2), "a", "{rendered}");
+        let (name, arguments) = tool_call_for_choice(&rendered, 1);
+        assert_eq!(name, "g", "{rendered}");
+        assert_eq!(arguments, "{}", "{rendered}");
+        let call = rendered.find("\"name\":\"g\"").expect("tool call dropped");
+        let finish = rendered
+            .find("\"finish_reason\":\"tool_calls\"")
+            .expect("finish_reason dropped");
+        assert!(
+            call < finish,
+            "finish_reason went out before the tool call it closes: {rendered}"
         );
     }
 
