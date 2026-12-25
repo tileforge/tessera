@@ -526,6 +526,7 @@ pub struct StreamRestorer<'a> {
     /// Output that was already safe to serve when a failure stopped the stream.
     salvage: String,
     deferred_documents: String,
+    deferred_open: Vec<Pending>,
     /// Threaded to every buffer this restorer opens. Set once from the request
     /// and never from anything the response says.
     format: crate::mapping::ClientFormat,
@@ -605,6 +606,7 @@ impl<'a> StreamRestorer<'a> {
             queued_bytes: 0,
             salvage: String::new(),
             deferred_documents: String::new(),
+            deferred_open: Vec::new(),
             format,
             groups: 0,
         }
@@ -649,6 +651,9 @@ impl<'a> StreamRestorer<'a> {
             out.push_str(&pending.event.render());
         }
         out.push_str(&self.release(String::new()));
+        for pending in self.deferred_open.drain(..) {
+            out.push_str(&pending.event.render());
+        }
         out.push_str(&std::mem::take(&mut self.deferred_documents));
         out
     }
@@ -889,7 +894,15 @@ impl<'a> StreamRestorer<'a> {
                 Ok((released, documents)) => {
                     if let Some(temporary) = self.pending.take() {
                         self.pending = held;
-                        self.defer_output(&temporary.event.render())?;
+                        if temporary
+                            .slots
+                            .keys()
+                            .any(|key| self.buffers.contains_key(key))
+                        {
+                            self.deferred_open.push(temporary);
+                        } else {
+                            self.defer_output(&temporary.event.render())?;
+                        }
                     } else {
                         self.pending = held;
                         if !documents.is_empty() {
@@ -961,6 +974,46 @@ impl<'a> StreamRestorer<'a> {
             return Err(StreamError::Stalled);
         }
         self.deferred_documents.push_str(chunk);
+        Ok(())
+    }
+
+    fn place_deferred_remainders(
+        &mut self,
+        remainders: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>, StreamError> {
+        let mut leftover = Vec::new();
+        for remainder in remainders {
+            if let Some(pending) = self
+                .deferred_open
+                .iter_mut()
+                .find(|pending| pending.slots.contains_key(&remainder.0))
+            {
+                place(pending, vec![remainder])?;
+            } else {
+                leftover.push(remainder);
+            }
+        }
+        Ok(leftover)
+    }
+
+    fn render_completed_deferred_open(&mut self) -> Result<(), StreamError> {
+        let mut still_open = Vec::new();
+        let mut completed = Vec::new();
+        for pending in self.deferred_open.drain(..) {
+            if pending
+                .slots
+                .keys()
+                .any(|key| self.buffers.contains_key(key))
+            {
+                still_open.push(pending);
+            } else {
+                completed.push(pending.event.render());
+            }
+        }
+        self.deferred_open = still_open;
+        for rendered in completed {
+            self.defer_output(&rendered)?;
+        }
         Ok(())
     }
 
@@ -1160,6 +1213,8 @@ impl<'a> StreamRestorer<'a> {
             }
         }
         self.buffers.retain(|key, _| !ends(key));
+        remainders = self.place_deferred_remainders(remainders)?;
+        self.render_completed_deferred_open()?;
 
         if let Some(pending) = &self.pending {
             let pending_ends = pending.slots.keys().any(ends);
@@ -1870,6 +1925,23 @@ mod restorer_tests {
         rendered.push_str(&restorer.finish().unwrap());
         assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
         assert_eq!(text_for_choice(&rendered, 1), "world", "{rendered}");
+    }
+
+    #[test]
+    fn a_deferred_open_text_event_still_receives_its_later_remainder() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"[\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "[", "{rendered}");
     }
 
     #[test]
