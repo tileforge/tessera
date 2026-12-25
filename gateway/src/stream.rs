@@ -6,7 +6,7 @@
 //! offsets, including the middle of a UTF-8 character. Restoring per chunk
 //! would emit `[PER` to the client and never recognize the token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 
 use axum::body::{Body, Bytes};
@@ -163,6 +163,8 @@ pub const MAX_HELD: usize = 64;
 /// the price of holding documents whole, and it is bounded, which streaming
 /// them is not.
 pub const MAX_TOOL_DOCUMENT_BYTES: usize = 256 << 10;
+
+pub const MAX_DEFERRED_BYTES: usize = MAX_TOOL_DOCUMENT_BYTES * MAX_ACTIVE_RUNS;
 
 /// Restores placeholders in text arriving piece by piece. A placeholder
 /// matching `[TYPE_N]` contains no `[`, so only the text from the last `[` with
@@ -523,6 +525,8 @@ pub struct StreamRestorer<'a> {
     queued_bytes: usize,
     /// Output that was already safe to serve when a failure stopped the stream.
     salvage: String,
+    deferred: VecDeque<Deferred>,
+    deferred_bytes: usize,
     /// Threaded to every buffer this restorer opens. Set once from the request
     /// and never from anything the response says.
     format: crate::mapping::ClientFormat,
@@ -578,6 +582,11 @@ struct Pending {
     slots: BTreeMap<String, String>,
 }
 
+enum Deferred {
+    Open(Pending),
+    Closed(String),
+}
+
 impl<'a> StreamRestorer<'a> {
     /// A restorer for a caller that declared nothing — see `RestoreBuffer::new`
     /// for why this is test-only.
@@ -601,6 +610,8 @@ impl<'a> StreamRestorer<'a> {
             queued: Vec::new(),
             queued_bytes: 0,
             salvage: String::new(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
             format,
             groups: 0,
         }
@@ -645,6 +656,13 @@ impl<'a> StreamRestorer<'a> {
             out.push_str(&pending.event.render());
         }
         out.push_str(&self.release(String::new()));
+        for item in self.deferred.drain(..) {
+            match item {
+                Deferred::Open(pending) => out.push_str(&pending.event.render()),
+                Deferred::Closed(chunk) => out.push_str(&chunk),
+            }
+        }
+        self.deferred_bytes = 0;
         out
     }
 
@@ -657,11 +675,13 @@ impl<'a> StreamRestorer<'a> {
             }
         }
         match self.flush(&Terminates::All) {
-            Ok((released, documents)) => {
-                out.push_str(&self.release(released));
-                out.push_str(&documents);
-                Ok(out)
-            }
+            Ok((released, documents)) => match self.release_flushed(released, documents) {
+                Ok(rendered) => {
+                    out.push_str(&rendered);
+                    Ok(out)
+                }
+                Err(error) => Err(self.keep(out, error)),
+            },
             // The final flush can fail on a run it cannot place. What was
             // rendered before it is still correct.
             Err(error) => Err(self.keep(out, error)),
@@ -677,9 +697,12 @@ impl<'a> StreamRestorer<'a> {
         }
         if data == "[DONE]" {
             let (released, documents) = self.flush(&Terminates::All)?;
-            let mut out = self.release(released);
-            out.push_str(&documents);
-            out.push_str(&event.render());
+            let mut out = self.release_flushed(released, documents)?;
+            if self.pending.is_none() && self.deferred.is_empty() {
+                out.push_str(&event.render());
+            } else if let Err(error) = self.defer_output(&event.render()) {
+                return Err(self.keep(out, error));
+            }
             return Ok(out);
         }
         // Anything else claiming to be data must parse. A truncated event that
@@ -702,9 +725,14 @@ impl<'a> StreamRestorer<'a> {
                 return self.hold(event);
             }
             let (released, documents) = self.flush(&terminates)?;
-            let mut out = self.release(released);
-            out.push_str(&documents);
-            out.push_str(&event.render());
+            let mut out = self.release_flushed(released, documents)?;
+            if self.pending.is_some() || !self.deferred.is_empty() {
+                if let Err(error) = self.defer_output(&event.render()) {
+                    return Err(self.keep(out, error));
+                }
+            } else {
+                out.push_str(&event.render());
+            }
             return Ok(out);
         }
 
@@ -825,9 +853,7 @@ impl<'a> StreamRestorer<'a> {
                 return Ok(String::new());
             }
             let (released, documents) = self.flush(&terminates)?;
-            let mut out = self.release(released);
-            out.push_str(&documents);
-            return Ok(out);
+            return self.release_flushed(released, documents);
         }
 
         // Everything in the event that is not the streamed text is restored
@@ -869,32 +895,104 @@ impl<'a> StreamRestorer<'a> {
         }
         let mut event = event;
         event.data = Some(rewritten.to_string());
-        let previous = self.pending.replace(Pending {
-            event,
-            slots: carried,
-        });
-        let released = previous
-            .map(|pending| pending.event.render())
-            .unwrap_or_default();
-        let mut out = self.release(released);
         let terminates = self.provider.stream_terminates(&parsed);
-        if terminates == Terminates::Nothing {
-            return Ok(out);
+        if self.pending_survives_foreign_finish(&carried, &terminates) {
+            let held = self.pending.take();
+            self.pending = Some(Pending {
+                event,
+                slots: carried,
+            });
+            match self.flush(&terminates) {
+                Ok((released, documents)) => {
+                    if let Some(temporary) = self.pending.take() {
+                        self.pending = held;
+                        if temporary
+                            .slots
+                            .keys()
+                            .any(|key| self.buffers.contains_key(key))
+                        {
+                            self.defer_open(temporary)?;
+                        } else {
+                            self.defer_output(&temporary.event.render())?;
+                        }
+                    } else {
+                        self.pending = held;
+                        if !documents.is_empty() {
+                            self.defer_output(&documents)?;
+                        }
+                        self.defer_output(&released)?;
+                    }
+                    Ok(String::new())
+                }
+                Err(error) => {
+                    if let Some(unfinished) = self.pending.take() {
+                        self.salvage.push_str(&unfinished.event.render());
+                    }
+                    self.pending = held;
+                    Err(self.keep(String::new(), error))
+                }
+            }
+        } else {
+            let previous = self.pending.replace(Pending {
+                event,
+                slots: carried,
+            });
+            let released_previous = previous.is_some();
+            let released = previous
+                .map(|pending| pending.event.render())
+                .unwrap_or_default();
+            let mut out = self.release(released);
+            if released_previous || (self.pending.is_some() && !self.deferred.is_empty()) {
+                let slots = self.pending.as_ref().map(|pending| pending.slots.clone());
+                out.push_str(&self.drain_deferred(slots.as_ref()));
+            }
+            if !self.deferred.is_empty() {
+                if let Some(pending) = self.pending.take() {
+                    let deferred = if pending
+                        .slots
+                        .keys()
+                        .any(|key| self.buffers.contains_key(key))
+                    {
+                        self.defer_open(pending)
+                    } else {
+                        self.defer_output(&pending.event.render())
+                    };
+                    if let Err(error) = deferred {
+                        return Err(self.keep(out, error));
+                    }
+                }
+            }
+            if terminates == Terminates::Nothing {
+                return Ok(out);
+            }
+            let (current, documents) = match self.flush(&terminates) {
+                Ok(flushed) => flushed,
+                Err(error) => return Err(self.keep(out, error)),
+            };
+            if self.pending.is_some() {
+                return Ok(out);
+            }
+            out.push_str(&self.drain_deferred(None));
+            if self.deferred.is_empty() {
+                out.push_str(&documents);
+                out.push_str(&current);
+            } else {
+                if let Err(error) = self.defer_output(&documents) {
+                    return Err(self.keep(out, error));
+                }
+                if let Err(error) = self.defer_output(&current) {
+                    return Err(self.keep(out, error));
+                }
+            }
+            Ok(out)
         }
-        let (current, documents) = match self.flush(&terminates) {
-            Ok(flushed) => flushed,
-            Err(error) => return Err(self.keep(out, error)),
-        };
-        out.push_str(&documents);
-        out.push_str(&current);
-        Ok(out)
     }
 
     /// Keep an event that ends nothing. With something already waiting it goes
     /// behind, so the provider's order survives; with nothing waiting there is
     /// nothing to wait for.
     fn hold(&mut self, event: SseEvent) -> Result<String, StreamError> {
-        if self.pending.is_none() {
+        if self.pending.is_none() && self.deferred.is_empty() {
             return Ok(event.render());
         }
         self.queued_bytes += event.render().len();
@@ -903,6 +1001,134 @@ impl<'a> StreamRestorer<'a> {
         }
         self.queued.push(event);
         Ok(String::new())
+    }
+
+    fn release_flushed(
+        &mut self,
+        released: String,
+        documents: String,
+    ) -> Result<String, StreamError> {
+        if self.pending.is_some() {
+            return Ok(released);
+        }
+        let mut out = self.release(released);
+        out.push_str(&self.drain_deferred(None));
+        if self.deferred.is_empty() {
+            out.push_str(&documents);
+        } else if let Err(error) = self.defer_output(&documents) {
+            return Err(self.keep(out, error));
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    fn deferred_bytes(&self) -> usize {
+        self.deferred_bytes
+    }
+
+    fn defer_output(&mut self, chunk: &str) -> Result<(), StreamError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.deferred_bytes.saturating_add(chunk.len()) > MAX_DEFERRED_BYTES {
+            return Err(StreamError::Stalled);
+        }
+        self.deferred_bytes += chunk.len();
+        self.deferred.push_back(Deferred::Closed(chunk.to_owned()));
+        Ok(())
+    }
+
+    fn place_deferred_remainders(
+        &mut self,
+        remainders: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>, StreamError> {
+        let mut leftover = Vec::new();
+        for remainder in remainders {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.slots.contains_key(&remainder.0))
+            {
+                leftover.push(remainder);
+            } else if let Some(Deferred::Open(pending)) = self.deferred.iter_mut().rev().find(|item| {
+                matches!(item, Deferred::Open(pending) if pending.slots.contains_key(&remainder.0))
+            }) {
+                let before = pending.event.render().len();
+                place(pending, vec![remainder])?;
+                let after = pending.event.render().len();
+                self.deferred_bytes = self.deferred_bytes.saturating_sub(before) + after;
+            } else {
+                leftover.push(remainder);
+            }
+        }
+        Ok(leftover)
+    }
+
+    fn defer_open(&mut self, pending: Pending) -> Result<(), StreamError> {
+        let len = pending.event.render().len();
+        if self.deferred_bytes.saturating_add(len) > MAX_DEFERRED_BYTES {
+            return Err(StreamError::Stalled);
+        }
+        self.deferred_bytes += len;
+        self.deferred.push_back(Deferred::Open(pending));
+        Ok(())
+    }
+
+    fn drain_deferred(&mut self, matching: Option<&BTreeMap<String, String>>) -> String {
+        let mut out = String::new();
+        while let Some(item) = self.deferred.front() {
+            let releasable = match item {
+                Deferred::Closed(_) => true,
+                Deferred::Open(pending) => {
+                    let ready = pending.slots.is_empty()
+                        || !pending
+                            .slots
+                            .keys()
+                            .any(|key| self.buffers.contains_key(key));
+                    let matched = matching.is_some_and(|slots| {
+                        pending.slots.keys().any(|key| slots.contains_key(key))
+                    });
+                    ready || matched
+                }
+            };
+            if !releasable {
+                break;
+            }
+            let item = self.deferred.pop_front().expect("front checked");
+            match item {
+                Deferred::Closed(chunk) => {
+                    self.deferred_bytes = self.deferred_bytes.saturating_sub(chunk.len());
+                    out.push_str(&chunk);
+                }
+                Deferred::Open(pending) => {
+                    let rendered = pending.event.render();
+                    self.deferred_bytes = self.deferred_bytes.saturating_sub(rendered.len());
+                    out.push_str(&rendered);
+                }
+            }
+        }
+        out
+    }
+
+    fn pending_survives_foreign_finish(
+        &self,
+        carried: &BTreeMap<String, String>,
+        terminates: &Terminates,
+    ) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        if *terminates == Terminates::Nothing {
+            return false;
+        }
+        let disjoint = carried.keys().all(|key| !pending.slots.contains_key(key));
+        let pending_ends = pending.slots.keys().any(|key| match terminates {
+            Terminates::All => true,
+            Terminates::Runs(keys) => keys.contains(key),
+            Terminates::Under(prefixes) => prefixes.iter().any(|prefix| key.starts_with(prefix)),
+            Terminates::Nothing => false,
+        });
+        disjoint && !pending_ends
     }
 
     /// Everything held behind the event just released.
@@ -1080,6 +1306,22 @@ impl<'a> StreamRestorer<'a> {
             }
         }
         self.buffers.retain(|key, _| !ends(key));
+        remainders = self.place_deferred_remainders(remainders)?;
+
+        if let Some(pending) = &self.pending {
+            let pending_ends = pending.slots.keys().any(ends);
+            let remainder_belongs = remainders
+                .iter()
+                .any(|(key, _)| pending.slots.contains_key(key));
+            if !pending_ends && !remainder_belongs {
+                if let Some((key, _)) = remainders.first() {
+                    self.salvage.push_str(&documents);
+                    return Err(StreamError::Unplaceable(key.clone()));
+                }
+                self.defer_output(&documents)?;
+                return Ok((String::new(), String::new()));
+            }
+        }
 
         let Some(mut pending) = self.pending.take() else {
             // Restored text with nowhere to go is not dropped quietly.
@@ -1424,6 +1666,47 @@ mod restorer_tests {
         out
     }
 
+    fn choice_content_offset(rendered: &str, index: u64, content: &str) -> usize {
+        choice_event_offset(rendered, index, |choice| {
+            choice.pointer("/delta/content").and_then(Value::as_str) == Some(content)
+        })
+        .unwrap_or_else(|| panic!("choice {index} content {content:?} missing: {rendered}"))
+    }
+
+    fn choice_finish_offset(rendered: &str, index: u64) -> usize {
+        choice_event_offset(rendered, index, |choice| {
+            choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some()
+        })
+        .unwrap_or_else(|| panic!("choice {index} finish_reason missing: {rendered}"))
+    }
+
+    fn choice_event_offset(
+        rendered: &str,
+        index: u64,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Option<usize> {
+        let mut offset = 0;
+        for line in rendered.split_inclusive('\n') {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if let Ok(value) = serde_json::from_str::<Value>(data.trim_end()) {
+                    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+                        if choices.iter().any(|choice| {
+                            choice.get("index").and_then(Value::as_u64) == Some(index)
+                                && matches(choice)
+                        }) {
+                            return Some(offset);
+                        }
+                    }
+                }
+            }
+            offset += line.len();
+        }
+        None
+    }
+
     #[test]
     fn interleaved_choices_do_not_share_a_hold_back_buffer() {
         // With `n > 1` each chunk carries one choice at array position 0. Keying
@@ -1618,6 +1901,403 @@ mod restorer_tests {
             .unwrap();
         let error = restorer.push(b"data: [DONE]\n\n").unwrap_err();
         assert!(matches!(error, StreamError::Unplaceable(_)), "{error}");
+    }
+
+    #[test]
+    fn another_choices_end_does_not_release_this_choices_waiting_event() {
+        // Choice 0 ends with a held `[`. Choice 1 finishes first. That finish
+        // must not release choice 0's waiting event, or the `[` has nowhere to
+        // go when choice 0 itself ends.
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+        let (name, arguments) = tool_call_for_choice(&rendered, 1);
+        assert_eq!(name, "g", "{rendered}");
+        assert_eq!(arguments, "{}", "{rendered}");
+    }
+
+    #[test]
+    fn a_document_closed_while_another_choice_is_held_still_follows_the_queued_event() {
+        // The held event stays held, so a keepalive queued behind it stays
+        // behind it too. The document waits with them and goes out after both.
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[],\"comment\":\"keepalive\"}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+        let held = rendered
+            .find("\"index\":0")
+            .expect("choice 0 event missing");
+        let keepalive = rendered.find("keepalive").expect("keepalive dropped");
+        let document = rendered.find("\"name\":\"g\"").expect("tool call dropped");
+        assert!(
+            held < keepalive && keepalive < document,
+            "a document overtook the held event or the keepalive queued before it: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_later_finish_reason_still_follows_the_deferred_tool_call() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        let call = rendered.find("\"name\":\"g\"").expect("tool call dropped");
+        let finish = rendered
+            .find("\"finish_reason\":\"tool_calls\"")
+            .expect("finish_reason dropped");
+        assert!(
+            call < finish,
+            "finish_reason went out before the tool call it closes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_remainder_from_another_choice_is_not_dropped_while_this_choice_is_held() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"[\"}}]}\n\n")
+            .unwrap();
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+            .unwrap();
+        let error = restorer
+            .push(
+                b"data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            )
+            .unwrap_err();
+        assert!(matches!(error, StreamError::Unplaceable(_)), "{error}");
+    }
+
+    #[test]
+    fn an_empty_finish_from_another_choice_does_not_release_this_choices_waiting_event() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+    }
+
+    #[test]
+    fn a_finish_beside_another_choices_text_does_not_release_this_choices_waiting_event() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "[", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "hello", "{rendered}");
+    }
+
+    #[test]
+    fn a_foreign_finish_still_places_its_own_held_remainder() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"[\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "[", "{rendered}");
+    }
+
+    #[test]
+    fn a_foreign_finish_beside_another_choices_text_keeps_that_text() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"world\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "world", "{rendered}");
+    }
+
+    #[test]
+    fn a_deferred_text_event_still_precedes_a_later_delta_of_the_same_run() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "ab", "{rendered}");
+    }
+
+    #[test]
+    fn a_deferred_open_text_event_still_receives_its_later_remainder() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"[\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "[", "{rendered}");
+    }
+
+    #[test]
+    fn a_later_deferred_delta_receives_the_remainder_for_its_run() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b[\"}},{\"index\":3,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "ab[", "{rendered}");
+    }
+
+    #[test]
+    fn a_finishing_delta_keeps_its_own_remainder_ahead_of_an_earlier_deferred_carrier() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b[\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "ab[", "{rendered}");
+    }
+
+    #[test]
+    fn a_completed_deferred_choice_still_precedes_its_finish_reason() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}},{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hellob", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 1), "a", "{rendered}");
+        let text = choice_content_offset(&rendered, 1, "a");
+        let finish = choice_finish_offset(&rendered, 1);
+        assert!(
+            text < finish,
+            "choice 1 finish_reason went out before its deferred text: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_deferred_tool_call_still_precedes_a_finish_carried_by_another_choice() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":2,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+        assert_eq!(text_for_choice(&rendered, 0), "hello", "{rendered}");
+        assert_eq!(text_for_choice(&rendered, 2), "a", "{rendered}");
+        let (name, arguments) = tool_call_for_choice(&rendered, 1);
+        assert_eq!(name, "g", "{rendered}");
+        assert_eq!(arguments, "{}", "{rendered}");
+        let call = rendered.find("\"name\":\"g\"").expect("tool call dropped");
+        let finish = rendered
+            .find("\"finish_reason\":\"tool_calls\"")
+            .expect("finish_reason dropped");
+        assert!(
+            call < finish,
+            "finish_reason went out before the tool call it closes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_later_content_block_stop_still_follows_the_deferred_tool_delta() {
+        use crate::provider::Anthropic;
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&Anthropic, &mapping);
+        let mut body = sse(
+            "content_block_delta",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":\
+             {\"type\":\"text_delta\",\"text\":\"[\"}}",
+        );
+        body.push_str(&tool_block(1, &["{}"]));
+        body.push_str(&block_stop(1));
+        body.push_str(&block_stop(0));
+        let mut rendered = restorer.push(body.as_bytes()).unwrap();
+        rendered.push_str(&restorer.finish().unwrap());
+
+        let document = rendered
+            .find("partial_json")
+            .unwrap_or_else(|| panic!("tool delta dropped: {rendered}"));
+        let stop = rendered
+            .find("content_block_stop")
+            .unwrap_or_else(|| panic!("content_block_stop dropped: {rendered}"));
+        assert!(
+            document < stop,
+            "content_block_stop went out before the tool delta it closes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn deferred_documents_cannot_grow_without_bound() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[\"}}]}\n\n")
+            .unwrap();
+        let arguments = format!("{{\"k\":\"{}\"}}", "x".repeat(8 << 10));
+        let mut error = None;
+        for index in 0.. {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":1,"delta":{"tool_calls":[{"index":index,"id":"c","type":"function","function":{"name":"g","arguments":arguments}}]},"finish_reason":"tool_calls"}]})
+            );
+            if let Err(failure) = restorer.push(event.as_bytes()) {
+                error = Some(failure);
+                break;
+            }
+            if index > (MAX_DEFERRED_BYTES / arguments.len()) + 2 {
+                break;
+            }
+        }
+        assert!(matches!(error, Some(StreamError::Stalled)), "{error:?}");
+    }
+
+    #[test]
+    fn deferred_open_events_cannot_grow_without_bound() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+            .unwrap();
+        let text = "x".repeat(8 << 10);
+        let mut error = None;
+        for index in 1.. {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"choices":[
+                    {"index":1,"delta":{"content": text}},
+                    {"index":2,"delta":{},"finish_reason":"stop"}
+                ]})
+            );
+            if let Err(failure) = restorer.push(event.as_bytes()) {
+                error = Some(failure);
+                break;
+            }
+            if index > (MAX_DEFERRED_BYTES / text.len()) + 2 {
+                break;
+            }
+        }
+        assert!(matches!(error, Some(StreamError::Stalled)), "{error:?}");
+    }
+
+    #[test]
+    fn a_stalled_defer_still_salvages_the_event_it_already_released() {
+        let mapping = mapped();
+        let mut restorer = StreamRestorer::new(&OpenAi, &mapping);
+        restorer
+            .push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+            .unwrap();
+        let text = "x".repeat(8 << 10);
+        for _ in 0.. {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"choices":[
+                    {"index":1,"delta":{"content": text}},
+                    {"index":2,"delta":{},"finish_reason":"stop"}
+                ]})
+            );
+            if restorer.push(event.as_bytes()).is_err() {
+                panic!("deferred queue stalled before the releasing event");
+            }
+            if restorer.deferred_bytes() + text.len() > MAX_DEFERRED_BYTES {
+                break;
+            }
+        }
+        let error = restorer
+            .push(
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"index":3,"delta":{"content": text}}]})
+                )
+                .as_bytes(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, StreamError::Stalled), "{error}");
+        let salvaged = restorer.salvage();
+        assert_eq!(text_for_choice(&salvaged, 0), "hello");
     }
 
     /// Concatenate every Anthropic text delta the client would have seen.
