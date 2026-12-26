@@ -1107,6 +1107,19 @@ mod tests {
             50_000,
             "a key the operator wrote is never overridden"
         );
+        for bound in [20_000, 50_000] {
+            let chars_only =
+                Config::from_toml(&with_audit(&format!("max_tool_chars = {bound}"))).unwrap();
+            assert_eq!(
+                (
+                    chars_only.max_tool_chars(),
+                    chars_only.detector_timeout_secs(),
+                    chars_only.detection_deadline_secs()
+                ),
+                (bound, 120, 150),
+                "a config that named only max_tool_chars = {bound} keeps that bound and takes the new timeout and deadline"
+            );
+        }
     }
 
     #[test]
